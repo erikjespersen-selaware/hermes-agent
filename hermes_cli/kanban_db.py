@@ -4178,6 +4178,11 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 # means "PR is done, task is re-spawnable", absence + recent PR-URL
 # comment means "PR may still be open, block re-spawn".
 
+# Default interval between worker-side PR-state polls (``gh pr view``).
+# Re-exported from :mod:`hermes_cli.kanban_pr_poller` for discoverability;
+# the canonical knob lives next to the poller's other tunables.
+_PR_POLL_INTERVAL = 300  # 5 minutes
+
 
 @dataclass
 class DispatchResult:
@@ -5502,6 +5507,17 @@ def dispatch_once(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+    # Worker-side PR-state poll (SPEC-kanban-pr-guard-fix Card (b)). The
+    # poller has its own global interval gate (default 5 min) so this
+    # call is amortised regardless of how often dispatch_once is invoked.
+    # We swallow exceptions defensively — a broken poller must never
+    # crash the dispatcher tick.
+    try:
+        from hermes_cli import kanban_pr_poller as _pr_poller
+        _pr_poller.maybe_poll_pr_states(conn)
+    except Exception:
+        import traceback
+        traceback.print_exc()
     return result
 
 
