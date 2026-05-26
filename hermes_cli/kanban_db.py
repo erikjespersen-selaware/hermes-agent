@@ -4141,7 +4141,11 @@ _RESPAWN_BLOCKER_RE = re.compile(
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
-_RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
+# Fallback signal only — primary signal is the ``pr_terminal`` event kind
+# (see :func:`record_pr_terminal`); narrow window keeps a stale review
+# from blocking re-spawn longer than a typical workday gap. Once
+# ``pr_terminal`` is written for a task, this window no longer matters.
+_RESPAWN_GUARD_PR_WINDOW = 14400  # 4 hours
 
 # Pattern matching a GitHub PR URL in task comments.
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
