@@ -3339,3 +3339,180 @@ def test_maybe_emit_scratch_tip_skips_non_scratch_workspaces(kanban_home, caplog
             ).fetchall()
             assert "tip_scratch_workspace" not in [e["kind"] for e in events]
 
+
+# ---------------------------------------------------------------------------
+# record_pr_terminal (Card (a) of SPEC-kanban-pr-guard-fix)
+# ---------------------------------------------------------------------------
+
+
+def _pr_terminal_rows(conn, task_id: str):
+    return conn.execute(
+        "SELECT kind, payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'pr_terminal'",
+        (task_id,),
+    ).fetchall()
+
+
+def test_record_pr_terminal_writes_row_with_correct_payload(kanban_home):
+    """SPEC §7 Card (a) #1: record_pr_terminal writes a row with the
+    correct payload."""
+    import json
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="probe")
+        inserted = kb.record_pr_terminal(
+            conn,
+            tid,
+            pr_url="https://github.com/example/repo/pull/42",
+            state="merged",
+            detected_via="comment",
+        )
+        assert inserted is True
+
+        rows = _pr_terminal_rows(conn, tid)
+        assert len(rows) == 1
+        payload = json.loads(rows[0]["payload"])
+        assert payload == {
+            "pr_url": "https://github.com/example/repo/pull/42",
+            "state": "merged",
+            "detected_via": "comment",
+        }
+
+
+def test_record_pr_terminal_is_idempotent_per_task(kanban_home):
+    """SPEC §7 Card (a) #2: calling it twice with the same task_id is a
+    no-op — single row remains, second call returns False."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="probe")
+        first = kb.record_pr_terminal(
+            conn,
+            tid,
+            pr_url="https://github.com/example/repo/pull/1",
+            state="merged",
+            detected_via="gh_poll",
+        )
+        # A second call — even with different state/detected_via —
+        # must be a silent no-op; the first event wins.
+        second = kb.record_pr_terminal(
+            conn,
+            tid,
+            pr_url="https://github.com/example/repo/pull/1",
+            state="closed",
+            detected_via="comment",
+        )
+        assert first is True
+        assert second is False
+
+        rows = _pr_terminal_rows(conn, tid)
+        assert len(rows) == 1
+        import json
+        payload = json.loads(rows[0]["payload"])
+        # First write is the surviving one.
+        assert payload["state"] == "merged"
+        assert payload["detected_via"] == "gh_poll"
+
+
+def test_record_pr_terminal_partial_index_does_not_affect_other_kinds(kanban_home):
+    """SPEC §7 Card (a) #3: insert ``pr_terminal`` then ``commented`` for
+    the same task → both present (proves partial index doesn't constrain
+    other kinds)."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="probe")
+        kb.record_pr_terminal(
+            conn,
+            tid,
+            pr_url="https://github.com/example/repo/pull/7",
+            state="merged",
+            detected_via="gh_poll",
+        )
+        kb.add_comment(conn, tid, author="tester", body="hello")
+        kb.add_comment(conn, tid, author="tester", body="hello again")
+
+        kinds = [
+            r["kind"]
+            for r in conn.execute(
+                "SELECT kind FROM task_events WHERE task_id = ? "
+                "ORDER BY id ASC",
+                (tid,),
+            ).fetchall()
+        ]
+        # commented appears twice (one per add_comment) — partial index
+        # leaves other kinds' append-only semantics untouched.
+        assert kinds.count("commented") == 2
+        assert kinds.count("pr_terminal") == 1
+
+
+def test_record_pr_terminal_index_is_per_task(kanban_home):
+    """SPEC §7 Card (a) #4: inserting pr_terminal for two different
+    task ids → both present (proves index scope is per-task)."""
+    with kb.connect() as conn:
+        t1 = kb.create_task(conn, title="task one")
+        t2 = kb.create_task(conn, title="task two")
+        a = kb.record_pr_terminal(
+            conn, t1,
+            pr_url="https://github.com/example/repo/pull/100",
+            state="merged", detected_via="comment",
+        )
+        b = kb.record_pr_terminal(
+            conn, t2,
+            pr_url="https://github.com/example/repo/pull/200",
+            state="closed", detected_via="gh_poll",
+        )
+        assert a is True
+        assert b is True
+        assert len(_pr_terminal_rows(conn, t1)) == 1
+        assert len(_pr_terminal_rows(conn, t2)) == 1
+
+
+def test_pr_terminal_cli_subcommand_writes_event(kanban_home, capsys):
+    """SPEC §7 Card (a) #5: ``kanban pr-terminal`` CLI subcommand writes
+    the event."""
+    import argparse
+    from hermes_cli import kanban as kanban_cli
+
+    def _run_cli(*argv: str) -> int:
+        root = argparse.ArgumentParser()
+        subp = root.add_subparsers(dest="cmd")
+        kanban_cli.build_parser(subp)
+        ns = root.parse_args(["kanban", *argv])
+        return kanban_cli.kanban_command(ns)
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="probe")
+
+    rc = _run_cli(
+        "pr-terminal",
+        tid,
+        "--pr-url", "https://github.com/example/repo/pull/77",
+        "--state", "merged",
+        "--detected-via", "comment",
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "pr_terminal recorded" in out
+
+    with kb.connect() as conn:
+        rows = _pr_terminal_rows(conn, tid)
+    assert len(rows) == 1
+    import json
+    payload = json.loads(rows[0]["payload"])
+    assert payload["pr_url"] == "https://github.com/example/repo/pull/77"
+    assert payload["state"] == "merged"
+    assert payload["detected_via"] == "comment"
+
+    # A second invocation must be a silent no-op (returns 0, prints
+    # the "already present" message) and must not insert a duplicate row.
+    rc2 = _run_cli(
+        "pr-terminal",
+        tid,
+        "--pr-url", "https://github.com/example/repo/pull/77",
+        "--state", "merged",
+        "--detected-via", "comment",
+    )
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "already present" in out2
+    with kb.connect() as conn:
+        rows = _pr_terminal_rows(conn, tid)
+    assert len(rows) == 1
+

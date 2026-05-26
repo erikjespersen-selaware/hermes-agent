@@ -541,6 +541,29 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_block.add_argument("--ids", nargs="+", default=None,
                          help="Additional task ids to block with the same reason (bulk mode)")
 
+    p_pr_term = sub.add_parser(
+        "pr-terminal",
+        help="Record a pr_terminal event (PR reached merged/closed state)",
+    )
+    p_pr_term.add_argument("task_id")
+    p_pr_term.add_argument(
+        "--pr-url",
+        required=True,
+        help="Full GitHub PR URL (https://github.com/<org>/<repo>/pull/<n>)",
+    )
+    p_pr_term.add_argument(
+        "--state",
+        required=True,
+        choices=["merged", "closed"],
+        help="Terminal state of the PR",
+    )
+    p_pr_term.add_argument(
+        "--detected-via",
+        required=True,
+        choices=["comment", "gh_poll"],
+        help="Which writer noticed the terminal state",
+    )
+
     p_schedule = sub.add_parser("schedule", help="Park one or more tasks in Scheduled (waiting on time, not human input)")
     p_schedule.add_argument("task_id")
     p_schedule.add_argument("reason", nargs="*", help="Reason/timing note (also appended as a comment)")
@@ -930,6 +953,7 @@ def kanban_command(args: argparse.Namespace) -> int:
         "complete": _cmd_complete,
         "edit":     _cmd_edit,
         "block":    _cmd_block,
+        "pr-terminal": _cmd_pr_terminal,
         "schedule": _cmd_schedule,
         "unblock":  _cmd_unblock,
         "promote":  _cmd_promote,
@@ -1841,6 +1865,36 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     with kb.connect() as conn:
         kb.add_comment(conn, args.task_id, author, body)
     print(f"Comment added to {args.task_id}")
+    return 0
+
+
+def _cmd_pr_terminal(args: argparse.Namespace) -> int:
+    """Record a ``pr_terminal`` event for a task."""
+    run_id = _worker_run_id_for(args.task_id)
+    try:
+        with kb.connect() as conn:
+            inserted = kb.record_pr_terminal(
+                conn,
+                args.task_id,
+                pr_url=args.pr_url,
+                state=args.state,
+                detected_via=args.detected_via,
+                run_id=run_id,
+            )
+    except ValueError as exc:
+        print(f"kanban: {exc}", file=sys.stderr)
+        return 2
+    if inserted:
+        print(
+            f"pr_terminal recorded for {args.task_id} "
+            f"(state={args.state}, via={args.detected_via})"
+        )
+    else:
+        # Idempotent no-op — duplicate writer; not an error.
+        print(
+            f"pr_terminal already present for {args.task_id} "
+            f"(no-op; existing event retained)"
+        )
     return 0
 
 

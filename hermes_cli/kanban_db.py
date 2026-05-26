@@ -944,6 +944,14 @@ CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, cre
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+
+-- At most one ``pr_terminal`` event per task. Partial index (SQLite >= 3.8)
+-- enforces idempotency at the DB layer for that kind only — other kinds
+-- (``heartbeat``, ``commented``, ``claim_extended``, ...) keep their
+-- append-only multiplicity. Paired with ``INSERT OR IGNORE`` in
+-- ``record_pr_terminal()`` so duplicate calls are a silent no-op.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_events_pr_terminal_once
+    ON task_events(task_id) WHERE kind = 'pr_terminal';
 """
 
 
@@ -2026,6 +2034,85 @@ def list_comments(conn: sqlite3.Connection, task_id: str) -> list[Comment]:
         )
         for r in rows
     ]
+
+
+def record_pr_terminal(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    pr_url: str,
+    state: str,
+    detected_via: str,
+    run_id: Optional[int] = None,
+) -> bool:
+    """Record a ``pr_terminal`` event for ``task_id``.
+
+    Signals that a GitHub PR associated with this task reached a terminal
+    state (merged or closed). Read by ``check_respawn_guard()`` to decide
+    whether the task may be re-spawned.
+
+    Idempotent at the DB layer via the ``idx_task_events_pr_terminal_once``
+    partial unique index — calling this twice for the same ``task_id`` is a
+    silent no-op (``INSERT OR IGNORE`` swallows the constraint violation).
+
+    Parameters
+    ----------
+    conn:
+        Open SQLite connection. The function manages its own write
+        transaction.
+    task_id:
+        Task whose PR reached a terminal state.
+    pr_url:
+        Full GitHub PR URL, e.g. ``https://github.com/<org>/<repo>/pull/<n>``.
+    state:
+        ``"merged"`` or ``"closed"``. Anything else raises ``ValueError``.
+    detected_via:
+        ``"comment"`` or ``"gh_poll"``. Records which writer noticed the
+        terminal state — useful for audit / debugging.
+    run_id:
+        Optional run id for grouping events by attempt.
+
+    Returns
+    -------
+    bool
+        ``True`` when a new row was inserted, ``False`` when this was a
+        duplicate (existing ``pr_terminal`` row already present for the
+        task).
+    """
+    if not task_id or not task_id.strip():
+        raise ValueError("task_id is required")
+    if not pr_url or not pr_url.strip():
+        raise ValueError("pr_url is required")
+    if state not in ("merged", "closed"):
+        raise ValueError(
+            f"state must be 'merged' or 'closed', got {state!r}"
+        )
+    if detected_via not in ("comment", "gh_poll"):
+        raise ValueError(
+            f"detected_via must be 'comment' or 'gh_poll', got {detected_via!r}"
+        )
+    payload = {
+        "pr_url": pr_url.strip(),
+        "state": state,
+        "detected_via": detected_via,
+    }
+    now = int(time.time())
+    pl = json.dumps(payload, ensure_ascii=False)
+    with write_txn(conn):
+        if not conn.execute(
+            "SELECT 1 FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone():
+            raise ValueError(f"unknown task {task_id}")
+        # INSERT OR IGNORE makes the partial unique index a silent no-op
+        # on duplicate writes. Multiple writers (spawned agent, gh poller,
+        # future webhook) can all call this safely without coordination.
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO task_events "
+            "(task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, ?, 'pr_terminal', ?, ?)",
+            (task_id, run_id, pl, now),
+        )
+        return cur.rowcount > 0
 
 
 def list_events(conn: sqlite3.Connection, task_id: str) -> list[Event]:
@@ -4061,6 +4148,35 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+
+# ---------------------------------------------------------------------------
+# PR terminal-state event kind
+# ---------------------------------------------------------------------------
+#
+# ``pr_terminal`` is a task_events kind written by ``record_pr_terminal()``
+# (see ~line 2040) when a GitHub PR associated with a task reaches a
+# terminal state (merged or closed). It is the primary signal read by
+# ``check_respawn_guard()`` to decide whether the task may be re-spawned.
+#
+# Payload schema:
+#     {
+#         "pr_url":       "https://github.com/<org>/<repo>/pull/<n>",
+#         "state":        "merged" | "closed",
+#         "detected_via": "comment" | "gh_poll"
+#     }
+#
+# Idempotency: enforced at the DB layer by the partial unique index
+# ``idx_task_events_pr_terminal_once`` in SCHEMA_SQL — at most one
+# ``pr_terminal`` row per task. Paired with ``INSERT OR IGNORE`` in
+# ``record_pr_terminal()`` so duplicate calls are a silent no-op.
+#
+# Writers (any may call ``record_pr_terminal``; DB idempotency handles
+# the race): the spawned agent (sandbox-side detection), the worker-side
+# PR-state poller (Card (b)), and any future webhook handler.
+#
+# Reader: ``check_respawn_guard()`` (Card (c)) — presence of this event
+# means "PR is done, task is re-spawnable", absence + recent PR-URL
+# comment means "PR may still be open, block re-spawn".
 
 
 @dataclass
