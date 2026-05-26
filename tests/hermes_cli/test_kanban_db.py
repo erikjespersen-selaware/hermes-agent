@@ -1278,6 +1278,119 @@ def test_respawn_guard_old_pr_comment_not_guarded(kanban_home):
     assert reason is None
 
 
+# ---------------------------------------------------------------------------
+# Respawn guard — pr_terminal event integration (SPEC-kanban-pr-guard-fix
+# §7 Card (c)). These exercise the rewritten PR-check block: ``pr_terminal``
+# event is the primary signal; comment scan is the fallback.
+# ---------------------------------------------------------------------------
+
+
+def test_respawn_guard_pr_terminal_event_allows_respawn(kanban_home):
+    """A ``pr_terminal`` event for the task → guard returns None.
+
+    SPEC §7 Card (c) test 1. Terminal-state signal is authoritative;
+    the task is re-spawnable regardless of any other PR-URL chatter.
+    """
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="merged-pr", assignee="alice")
+        kb.record_pr_terminal(
+            conn,
+            t,
+            pr_url="https://github.com/totemx-AI/subsidysmart/pull/99",
+            state="merged",
+            detected_via="gh_poll",
+        )
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason is None
+
+
+def test_respawn_guard_recent_pr_comment_no_terminal_event_blocks(kanban_home):
+    """PR URL in a recent comment + no ``pr_terminal`` event → ``active_pr``.
+
+    SPEC §7 Card (c) test 2. Fallback path: assume PR still open, block
+    re-spawn to avoid duplicate PR.
+    """
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="open-pr", assignee="alice")
+        kb.add_comment(
+            conn, t, "worker",
+            "PR opened: https://github.com/totemx-AI/subsidysmart/pull/100",
+        )
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason == "active_pr"
+
+
+def test_respawn_guard_stale_pr_comment_no_terminal_event_allows(kanban_home):
+    """PR URL in a comment older than 4h + no ``pr_terminal`` → None.
+
+    SPEC §7 Card (c) test 3. Fallback window expired, no terminal event:
+    re-spawn allowed (assume stale signal).
+    """
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="stale-pr", assignee="alice")
+        stale_ts = int(time.time()) - kb._RESPAWN_GUARD_PR_WINDOW - 60
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) "
+            "VALUES (?, 'worker', "
+            "'PR: https://github.com/totemx-AI/subsidysmart/pull/101', ?)",
+            (t, stale_ts),
+        )
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason is None
+
+
+def test_respawn_guard_pr_terminal_beats_recent_comment(kanban_home):
+    """PR URL in a recent comment AND ``pr_terminal`` event → None.
+
+    SPEC §7 Card (c) test 4. Terminal-state signal beats comment-scan
+    fallback even when both signals are present and the comment is
+    within the 4h window.
+    """
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="merged-but-recent-comment", assignee="alice")
+        # Recent PR-URL comment that would normally trigger active_pr...
+        kb.add_comment(
+            conn, t, "worker",
+            "PR opened: https://github.com/totemx-AI/subsidysmart/pull/102",
+        )
+        # ...but the PR has since merged, recorded as pr_terminal.
+        kb.record_pr_terminal(
+            conn,
+            t,
+            pr_url="https://github.com/totemx-AI/subsidysmart/pull/102",
+            state="merged",
+            detected_via="comment",
+        )
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason is None
+
+
+def test_respawn_guard_pr_terminal_logs_at_info(kanban_home, caplog):
+    """Guard logs at INFO when bypassed by a ``pr_terminal`` event.
+
+    SPEC §7 Card (c) test 5 + §10 Q5. Useful for "why did this task
+    re-spawn?" debugging. Log line, not a new event kind.
+    """
+    import logging
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="merged-log", assignee="alice")
+        kb.record_pr_terminal(
+            conn,
+            t,
+            pr_url="https://github.com/totemx-AI/subsidysmart/pull/103",
+            state="closed",
+            detected_via="gh_poll",
+        )
+        with caplog.at_level(logging.INFO, logger="hermes_cli.kanban_db"):
+            reason = kb.check_respawn_guard(conn, t)
+    assert reason is None
+    assert any(
+        "pr_terminal event" in rec.message and t in rec.message
+        for rec in caplog.records
+        if rec.levelno == logging.INFO
+    ), f"expected INFO log mentioning pr_terminal event for {t}; got {caplog.records!r}"
+
+
 def test_dispatch_respawn_guard_defers_auth_error_without_auto_block(
     kanban_home, all_assignees_spawnable
 ):

@@ -5110,8 +5110,14 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
 
     ``"active_pr"``
         A GitHub PR URL appears in a recent task comment (within
-        ``_RESPAWN_GUARD_PR_WINDOW`` seconds).  A prior worker already
-        opened a PR; re-spawning risks a duplicate PR on the same task.
+        ``_RESPAWN_GUARD_PR_WINDOW`` seconds) AND no ``pr_terminal``
+        event has been recorded for this task. A prior worker opened
+        a PR that is still presumed open; re-spawning risks a
+        duplicate PR on the same task.
+
+        Once a ``pr_terminal`` event exists for the task (PR merged
+        or closed), this fallback is bypassed and re-spawn is allowed
+        — the terminal-state signal is authoritative.
 
     Stale / dead claim locks are NOT a guard reason — they are handled
     by ``release_stale_claims`` and ``detect_crashed_workers`` which
@@ -5141,7 +5147,29 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
     ).fetchone():
         return "recent_success"
 
-    # 3. GitHub PR URL in a recent comment — prior worker already opened a PR.
+    # 3. PR signal — primary: ``pr_terminal`` event; fallback: comment scan.
+    #
+    # Primary: a ``pr_terminal`` event for this task means a writer
+    # (spawned agent, gh-poller, or future webhook) has observed the PR
+    # reach merged/closed state. The task is in a re-spawnable state;
+    # do NOT block. The fallback comment scan is bypassed entirely —
+    # the event is authoritative regardless of how recently the PR URL
+    # appeared in comments.
+    pr_terminal_row = conn.execute(
+        "SELECT id FROM task_events "
+        "WHERE task_id = ? AND kind = 'pr_terminal' LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if pr_terminal_row is not None:
+        _log.info(
+            "respawn-guard: task %s has pr_terminal event — re-spawn allowed",
+            task_id,
+        )
+        return None
+
+    # Fallback: recent PR URL in a comment with no ``pr_terminal`` event.
+    # Pre-Card-(a) world, or a PR that's still open. Block re-spawn to
+    # avoid a duplicate-PR race.
     pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
     for c in conn.execute(
         "SELECT body FROM task_comments WHERE task_id = ? AND created_at >= ?",
